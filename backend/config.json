@@ -1,0 +1,7 @@
+{
+  "jwt_secret": "CHANGE_ME_SUPER_SECRET",
+  "database_path": "backend/db.sqlite3",
+  "host": "5.83.140.100",
+  "port": 8000,
+  "allow_origins": ["*"]
+}

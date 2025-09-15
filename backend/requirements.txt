@@ -1,0 +1,7 @@
+fastapi==0.111.1
+uvicorn[standard]==0.30.1
+SQLAlchemy==2.0.32
+passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
+PyJWT==2.9.0
+pydantic==2.8.2

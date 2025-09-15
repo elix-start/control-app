@@ -284,20 +284,93 @@ async def agent_main():
                         elif mtype == 'file_list':
                             print(f"[AGENT DEBUG] Processing file_list request")
                             try:
-                                path = Path(str(payload.get('path') or ("C:/" if os.name == 'nt' else "/")))
+                                requested_path = payload.get('path', '')
                                 entries = []
-                                for child in path.iterdir():
-                                    try:
-                                        entries.append({
-                                            'name': child.name,
-                                            'is_dir': child.is_dir(),
-                                            'size': child.stat().st_size if child.is_file() else 0,
-                                            'path': str(child),
-                                        })
-                                    except Exception:
-                                        continue
-                                print(f"[AGENT DEBUG] Sending file_list response with {len(entries)} entries")
-                                await send('file_list', {'path': str(path), 'entries': entries})
+                                
+                                # Handle special paths
+                                if requested_path == '' or requested_path == '__drives__':
+                                    # Show system drives/volumes
+                                    if os.name == 'nt':  # Windows
+                                        import string
+                                        for drive_letter in string.ascii_uppercase:
+                                            drive_path = f"{drive_letter}:\\"
+                                            if os.path.exists(drive_path):
+                                                try:
+                                                    # Get drive info
+                                                    usage = psutil.disk_usage(drive_path)
+                                                    total_gb = usage.total / (1024**3)
+                                                    free_gb = usage.free / (1024**3)
+                                                    entries.append({
+                                                        'name': f"Диск {drive_letter}: ({free_gb:.1f} ГБ свободно из {total_gb:.1f} ГБ)",
+                                                        'is_dir': True,
+                                                        'size': 0,
+                                                        'path': drive_path,
+                                                    })
+                                                except Exception:
+                                                    entries.append({
+                                                        'name': f"Диск {drive_letter}:",
+                                                        'is_dir': True,
+                                                        'size': 0,
+                                                        'path': drive_path,
+                                                    })
+                                    else:  # Unix-like systems
+                                        # Show root and common directories
+                                        common_paths = [
+                                            ('/', 'Корневая файловая система'),
+                                            ('/home', 'Домашние папки'),
+                                            ('/usr', 'Системные программы'),
+                                            ('/var', 'Переменные данные'),
+                                            ('/tmp', 'Временные файлы'),
+                                        ]
+                                        for path_str, description in common_paths:
+                                            if os.path.exists(path_str):
+                                                entries.append({
+                                                    'name': description,
+                                                    'is_dir': True,
+                                                    'size': 0,
+                                                    'path': path_str,
+                                                })
+                                    
+                                    print(f"[AGENT DEBUG] Sending drives list with {len(entries)} drives")
+                                    await send('file_list', {'path': '', 'entries': entries})
+                                
+                                elif requested_path == '~':
+                                    # Home directory
+                                    home_path = Path.home()
+                                    for child in home_path.iterdir():
+                                        try:
+                                            entries.append({
+                                                'name': child.name,
+                                                'is_dir': child.is_dir(),
+                                                'size': child.stat().st_size if child.is_file() else 0,
+                                                'path': str(child),
+                                            })
+                                        except Exception:
+                                            continue
+                                    print(f"[AGENT DEBUG] Sending home directory with {len(entries)} entries")
+                                    await send('file_list', {'path': str(home_path), 'entries': entries})
+                                
+                                else:
+                                    # Regular directory listing
+                                    path = Path(requested_path)
+                                    if not path.exists():
+                                        await send('file_list', {'path': str(path), 'entries': [], 'error': 'Путь не существует'})
+                                        return
+                                        
+                                    for child in path.iterdir():
+                                        try:
+                                            entries.append({
+                                                'name': child.name,
+                                                'is_dir': child.is_dir(),
+                                                'size': child.stat().st_size if child.is_file() else 0,
+                                                'path': str(child),
+                                            })
+                                        except Exception:
+                                            continue
+                                    
+                                    print(f"[AGENT DEBUG] Sending file_list response with {len(entries)} entries")
+                                    await send('file_list', {'path': str(path), 'entries': entries})
+                                    
                             except Exception as e:
                                 print(f"[AGENT DEBUG] file_list failed: {e}")
                                 await send('error', {'message': f'file_list failed: {e}'})

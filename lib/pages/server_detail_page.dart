@@ -7,6 +7,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../models/server.dart';
 import '../services/server_service.dart';
+import '../services/api_client.dart';
 
 class ServerDetailPage extends StatefulWidget {
   final ServerModel server;
@@ -14,6 +15,783 @@ class ServerDetailPage extends StatefulWidget {
 
   @override
   State<ServerDetailPage> createState() => _ServerDetailPageState();
+}
+
+class _AITab extends StatefulWidget {
+  final ServerModel server;
+
+  const _AITab({required this.server});
+
+  @override
+  _AITabState createState() => _AITabState();
+}
+
+class _AITabState extends State<_AITab> {
+  final TextEditingController _messageController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
+  List<ChatSession> _sessions = [];
+  ChatSession? _currentSession;
+  List<ChatMessage> _messages = [];
+  bool _isTyping = false;
+  bool _isLoading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSessions();
+  }
+
+  @override
+  void dispose() {
+    _messageController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadSessions() async {
+    setState(() => _isLoading = true);
+    try {
+      final response = await ApiClient.I.get('/client/ai/sessions/${widget.server.id}');
+      final sessions = (response['sessions'] as List)
+          .map((s) => ChatSession.fromJson(s))
+          .toList();
+      
+      setState(() {
+        _sessions = sessions;
+        if (_sessions.isNotEmpty && _currentSession == null) {
+          _currentSession = _sessions.first;
+          _loadSessionMessages(_currentSession!.id);
+        }
+      });
+    } catch (e) {
+      print('Error loading sessions: $e');
+    } finally {
+      setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _loadSessionMessages(String sessionId) async {
+    try {
+      final response = await ApiClient.I.get('/client/ai/sessions/$sessionId/messages');
+      final messages = (response['messages'] as List)
+          .map((m) => ChatMessage(
+                text: m['content'],
+                isUser: m['role'] == 'user',
+                timestamp: DateTime.parse(m['timestamp']),
+              ))
+          .toList();
+      
+      setState(() {
+        _messages = messages;
+      });
+      _scrollToBottom();
+    } catch (e) {
+      print('Error loading messages: $e');
+    }
+  }
+
+  Future<void> _createNewSession() async {
+    try {
+      final response = await ApiClient.I.post('/client/ai/sessions/${widget.server.id}/new', {});
+      final newSession = ChatSession(
+        id: response['session_id'],
+        name: response['name'],
+        messageCount: 0,
+        createdAt: DateTime.now(),
+        updatedAt: DateTime.now(),
+      );
+      
+      setState(() {
+        _sessions.insert(0, newSession);
+        _currentSession = newSession;
+        _messages = [
+          ChatMessage(
+            text: 'Привет! Я ваш ИИ-ассистент для управления сервером. У меня есть собственная терминальная сессия для выполнения команд. Чем могу помочь?',
+            isUser: false,
+            timestamp: DateTime.now(),
+          )
+        ];
+      });
+      _scrollToBottom();
+    } catch (e) {
+      print('Error creating session: $e');
+    }
+  }
+
+  Future<void> _deleteSession(String sessionId) async {
+    try {
+      await ApiClient.I.delete('/client/ai/sessions/$sessionId');
+      setState(() {
+        _sessions.removeWhere((s) => s.id == sessionId);
+        if (_currentSession?.id == sessionId) {
+          _currentSession = _sessions.isNotEmpty ? _sessions.first : null;
+          if (_currentSession != null) {
+            _loadSessionMessages(_currentSession!.id);
+          } else {
+            _messages.clear();
+          }
+        }
+      });
+    } catch (e) {
+      print('Error deleting session: $e');
+    }
+  }
+
+  void _switchSession(ChatSession session) {
+    if (_currentSession?.id != session.id) {
+      setState(() {
+        _currentSession = session;
+      });
+      _loadSessionMessages(session.id);
+    }
+  }
+
+  void _sendMessage() async {
+    final text = _messageController.text.trim();
+    if (text.isEmpty || _currentSession == null) return;
+
+    setState(() {
+      _messages.add(ChatMessage(
+        text: text,
+        isUser: true,
+        timestamp: DateTime.now(),
+      ));
+      _isTyping = true;
+    });
+
+    _messageController.clear();
+    _scrollToBottom();
+
+    try {
+      // Отправляем запрос к реальному ИИ через backend с session_id
+      final response = await ApiClient.I.post('/client/ai/chat', {
+        'message': text,
+        'server_id': widget.server.id,
+        'session_id': _currentSession!.id,
+      });
+
+      if (mounted) {
+        final aiResponse = response['response'] as String;
+        
+        // Проверяем, содержит ли ответ команды для выполнения
+        if (aiResponse.contains('🔧 Выполнена команда:') || 
+            aiResponse.contains('💻 Системная информация:') ||
+            aiResponse.contains('⚙️ Активные процессы:') ||
+            aiResponse.contains('📁 Содержимое папки') ||
+            aiResponse.contains('📸 Скриншот сделан') ||
+            aiResponse.contains('📋 Содержимое буфера обмена:')) {
+          // Это результат выполнения команды - показываем с особым форматированием
+          setState(() {
+            _messages.add(ChatMessage(
+              text: aiResponse,
+              isUser: false,
+              timestamp: DateTime.now(),
+              isCommandResult: true,
+            ));
+            _isTyping = false;
+          });
+        } else {
+          // Обычный ответ ИИ
+          setState(() {
+            _messages.add(ChatMessage(
+              text: aiResponse,
+              isUser: false,
+              timestamp: DateTime.now(),
+            ));
+            _isTyping = false;
+          });
+        }
+        _scrollToBottom();
+        
+        // Обновляем счетчик сообщений в сессии
+        final sessionIndex = _sessions.indexWhere((s) => s.id == _currentSession!.id);
+        if (sessionIndex != -1) {
+          _sessions[sessionIndex] = ChatSession(
+            id: _currentSession!.id,
+            name: _currentSession!.name,
+            messageCount: _messages.length,
+            createdAt: _currentSession!.createdAt,
+            updatedAt: DateTime.now(),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _messages.add(ChatMessage(
+            text: 'Извините, произошла ошибка при обращении к ИИ. Попробуйте еще раз.',
+            isUser: false,
+            timestamp: DateTime.now(),
+          ));
+          _isTyping = false;
+        });
+        _scrollToBottom();
+      }
+    }
+  }
+
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scrollController.hasClients) {
+        _scrollController.animateTo(
+          _scrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 300),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.white,
+      body: Row(
+        children: [
+          // Боковая панель с чатами
+          Container(
+            width: 280,
+            decoration: BoxDecoration(
+              color: Colors.grey.shade50,
+              border: Border(
+                right: BorderSide(
+                  color: Colors.grey.shade200,
+                  width: 1,
+                ),
+              ),
+            ),
+            child: Column(
+              children: [
+                // Заголовок панели чатов
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    border: Border(
+                      bottom: BorderSide(
+                        color: Colors.grey.shade200,
+                        width: 1,
+                      ),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.chat_bubble_outline,
+                        color: Colors.grey.shade600,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        'ИИ Чаты',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.grey.shade800,
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        onPressed: _createNewSession,
+                        icon: Icon(
+                          Icons.add,
+                          color: Colors.blue.shade600,
+                          size: 20,
+                        ),
+                        tooltip: 'Новый чат',
+                      ),
+                    ],
+                  ),
+                ),
+                
+                // Список чатов
+                Expanded(
+                  child: _isLoading
+                      ? const Center(child: CircularProgressIndicator())
+                      : _sessions.isEmpty
+                          ? Center(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(
+                                    Icons.chat_bubble_outline,
+                                    size: 48,
+                                    color: Colors.grey.shade400,
+                                  ),
+                                  const SizedBox(height: 16),
+                                  Text(
+                                    'Нет чатов',
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      color: Colors.grey.shade600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    'Создайте новый чат для начала',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: Colors.grey.shade500,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 16),
+                                  ElevatedButton.icon(
+                                    onPressed: _createNewSession,
+                                    icon: const Icon(Icons.add, size: 16),
+                                    label: const Text('Новый чат'),
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: Colors.blue.shade600,
+                                      foregroundColor: Colors.white,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            )
+                          : ListView.builder(
+                              itemCount: _sessions.length,
+                              itemBuilder: (context, index) {
+                                final session = _sessions[index];
+                                final isSelected = _currentSession?.id == session.id;
+                                
+                                return Container(
+                                  margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: isSelected ? Colors.blue.shade50 : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: isSelected
+                                        ? Border.all(color: Colors.blue.shade200)
+                                        : null,
+                                  ),
+                                  child: ListTile(
+                                    onTap: () => _switchSession(session),
+                                    leading: Container(
+                                      padding: const EdgeInsets.all(6),
+                                      decoration: BoxDecoration(
+                                        color: isSelected
+                                            ? Colors.blue.shade100
+                                            : Colors.grey.shade200,
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Icon(
+                                        Icons.smart_toy_rounded,
+                                        size: 16,
+                                        color: isSelected
+                                            ? Colors.blue.shade700
+                                            : Colors.grey.shade600,
+                                      ),
+                                    ),
+                                    title: Text(
+                                      session.name,
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+                                        color: isSelected
+                                            ? Colors.blue.shade700
+                                            : Colors.grey.shade800,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    subtitle: Text(
+                                      '${session.messageCount} сообщений',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: Colors.grey.shade500,
+                                      ),
+                                    ),
+                                    trailing: PopupMenuButton<String>(
+                                      onSelected: (value) {
+                                        if (value == 'delete') {
+                                          _deleteSession(session.id);
+                                        }
+                                      },
+                                      itemBuilder: (context) => [
+                                        const PopupMenuItem(
+                                          value: 'delete',
+                                          child: Row(
+                                            children: [
+                                              Icon(Icons.delete_outline, size: 16),
+                                              SizedBox(width: 8),
+                                              Text('Удалить'),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                      child: Icon(
+                                        Icons.more_vert,
+                                        size: 16,
+                                        color: Colors.grey.shade500,
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                ),
+              ],
+            ),
+          ),
+          
+          // Основная область чата
+          Expanded(
+            child: _currentSession == null
+                ? Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.smart_toy_rounded,
+                          size: 64,
+                          color: Colors.grey.shade400,
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          'Выберите чат или создайте новый',
+                          style: TextStyle(
+                            fontSize: 18,
+                            color: Colors.grey.shade600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : Column(
+                    children: [
+                      // Заголовок текущего чата
+                      Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          border: Border(
+                            bottom: BorderSide(
+                              color: Colors.grey.shade200,
+                              width: 1,
+                            ),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: Colors.blue.shade50,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Icon(
+                                Icons.smart_toy_rounded,
+                                color: Colors.blue.shade600,
+                                size: 20,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _currentSession!.name,
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w600,
+                                      color: Colors.grey.shade800,
+                                    ),
+                                  ),
+                                  Text(
+                                    'Сервер: ${widget.server.name ?? widget.server.code}',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: Colors.grey.shade500,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      
+                      // Область сообщений
+                      Expanded(
+                        child: ListView.builder(
+                          controller: _scrollController,
+                          padding: const EdgeInsets.all(16),
+                          itemCount: _messages.length + (_isTyping ? 1 : 0),
+                          itemBuilder: (context, index) {
+                            if (index == _messages.length && _isTyping) {
+                              return _buildTypingIndicator();
+                            }
+                            return _buildMessageBubble(_messages[index]);
+                          },
+                        ),
+                      ),
+                      
+                      // Поле ввода
+                      _buildInputField(),
+                    ],
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMessageBubble(ChatMessage message) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (!message.isUser) ...[
+            Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                color: Colors.blue.shade100,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Icon(
+                Icons.smart_toy_rounded,
+                size: 18,
+                color: Colors.blue.shade600,
+              ),
+            ),
+            const SizedBox(width: 12),
+          ],
+          Expanded(
+            child: Column(
+              crossAxisAlignment: message.isUser 
+                  ? CrossAxisAlignment.end 
+                  : CrossAxisAlignment.start,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: message.isUser 
+                        ? Colors.blue.shade600
+                        : Colors.grey.shade100,
+                    borderRadius: BorderRadius.circular(18).copyWith(
+                      bottomRight: message.isUser 
+                          ? const Radius.circular(4)
+                          : const Radius.circular(18),
+                      bottomLeft: !message.isUser 
+                          ? const Radius.circular(4)
+                          : const Radius.circular(18),
+                    ),
+                  ),
+                  child: Text(
+                    message.text,
+                    style: TextStyle(
+                      color: message.isUser 
+                          ? Colors.white
+                          : Colors.grey.shade800,
+                      fontSize: 15,
+                      height: 1.4,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  _formatTime(message.timestamp),
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: Colors.grey.shade500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (message.isUser) ...[
+            const SizedBox(width: 12),
+            Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                color: Colors.green.shade100,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Icon(
+                Icons.person_rounded,
+                size: 18,
+                color: Colors.green.shade600,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTypingIndicator() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 32,
+            height: 32,
+            decoration: BoxDecoration(
+              color: Colors.blue.shade100,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Icon(
+              Icons.smart_toy_rounded,
+              size: 18,
+              color: Colors.blue.shade600,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 12,
+            ),
+            decoration: BoxDecoration(
+              color: Colors.grey.shade100,
+              borderRadius: BorderRadius.circular(18).copyWith(
+                bottomLeft: const Radius.circular(4),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildTypingDot(0),
+                const SizedBox(width: 4),
+                _buildTypingDot(200),
+                const SizedBox(width: 4),
+                _buildTypingDot(400),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTypingDot(int delay) {
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0.4, end: 1.0),
+      duration: const Duration(milliseconds: 600),
+      builder: (context, value, child) {
+        return Container(
+          width: 6,
+          height: 6,
+          decoration: BoxDecoration(
+            color: Colors.grey.shade400.withOpacity(value),
+            shape: BoxShape.circle,
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildInputField() {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        border: Border(
+          top: BorderSide(
+            color: Colors.grey.shade200,
+            width: 1,
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Container(
+              decoration: BoxDecoration(
+                color: Colors.grey.shade50,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: Colors.grey.shade200,
+                  width: 1,
+                ),
+              ),
+              child: TextField(
+                controller: _messageController,
+                decoration: const InputDecoration(
+                  hintText: 'Напишите сообщение...',
+                  border: InputBorder.none,
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 12,
+                  ),
+                ),
+                maxLines: null,
+                textInputAction: TextInputAction.send,
+                onSubmitted: (_) => _sendMessage(),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Container(
+            decoration: BoxDecoration(
+              color: Colors.blue.shade600,
+              borderRadius: BorderRadius.circular(24),
+            ),
+            child: IconButton(
+              onPressed: _sendMessage,
+              icon: const Icon(
+                Icons.send_rounded,
+                color: Colors.white,
+                size: 20,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _formatTime(DateTime time) {
+    return '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
+  }
+}
+
+class ChatMessage {
+  final String text;
+  final bool isUser;
+  final DateTime timestamp;
+  final bool isCommandResult;
+
+  ChatMessage({
+    required this.text,
+    required this.isUser,
+    required this.timestamp,
+    this.isCommandResult = false,
+  });
+}
+
+class ChatSession {
+  final String id;
+  final String name;
+  final int messageCount;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  ChatSession({
+    required this.id,
+    required this.name,
+    required this.messageCount,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  factory ChatSession.fromJson(Map<String, dynamic> json) {
+    return ChatSession(
+      id: json['id'],
+      name: json['name'],
+      messageCount: json['message_count'],
+      createdAt: DateTime.parse(json['created_at']),
+      updatedAt: DateTime.parse(json['updated_at']),
+    );
+  }
 }
 
 class _ProcessesTab extends StatelessWidget {
@@ -114,7 +892,7 @@ class _ProcessesTab extends StatelessWidget {
   }
 }
 
-class _FilesTab extends StatelessWidget {
+class _FilesTab extends StatefulWidget {
   final String path;
   final List<Map<String, dynamic>> entries;
   final void Function(String path) onOpenDir;
@@ -134,17 +912,56 @@ class _FilesTab extends StatelessWidget {
     this.previewSize,
   });
 
+  @override
+  State<_FilesTab> createState() => _FilesTabState();
+}
+
+class _FilesTabState extends State<_FilesTab> {
+  late TextEditingController _pathController;
+  bool _isEditingPath = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _pathController = TextEditingController();
+  }
+
+  @override
+  void didUpdateWidget(_FilesTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_isEditingPath) {
+      _pathController.text = widget.path;
+    }
+  }
+
+  @override
+  void dispose() {
+    _pathController.dispose();
+    super.dispose();
+  }
+
   String _parentPath(String p) {
-    if (p.isEmpty) return p;
+    if (p.isEmpty) return '';
     // Support both Windows and POSIX
     final sep = p.contains('\\') ? '\\' : '/';
     final parts = p.split(RegExp(r"[\\/]"));
-    if (parts.isEmpty) return p;
+    if (parts.isEmpty) return '';
     parts.removeLast();
-    if (parts.isEmpty) return p;
+    if (parts.isEmpty) return '';
     var parent = parts.join(sep);
     if (parent.isEmpty && sep == '/') parent = '/';
     return parent;
+  }
+
+  void _navigateToPath() {
+    final path = _pathController.text.trim();
+    setState(() => _isEditingPath = false);
+    widget.onOpenDir(path);
+  }
+
+  void _goToMyComputer() {
+    // Специальный путь для "Мой компьютер" с дисками
+    widget.onOpenDir('__drives__');
   }
 
   @override
@@ -160,26 +977,106 @@ class _FilesTab extends StatelessWidget {
             color: theme.colorScheme.surfaceContainer,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12.0),
-              child: Row(
+              padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 8.0),
+              child: Column(
                 children: [
-                  Expanded(
-                    child: Text(
-                      path.isEmpty ? '(корень)' : path,
-                      style: theme.textTheme.bodyMedium?.copyWith(fontFamily: 'monospace'),
-                      overflow: TextOverflow.ellipsis,
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _isEditingPath
+                          ? TextField(
+                              controller: _pathController,
+                              decoration: const InputDecoration(
+                                hintText: 'Введите путь (например: C:\\ или /home)',
+                                border: OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                              style: const TextStyle(fontFamily: 'monospace'),
+                              autofocus: true,
+                              onSubmitted: (_) => _navigateToPath(),
+                            )
+                          : GestureDetector(
+                              onTap: () {
+                                setState(() {
+                                  _isEditingPath = true;
+                                  _pathController.text = widget.path;
+                                });
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                                child: Row(
+                                  children: [
+                                    Icon(Icons.folder_open_rounded, size: 16, color: Colors.amber.shade700),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        widget.path.isEmpty ? 'Мой компьютер' : widget.path,
+                                        style: theme.textTheme.bodyMedium?.copyWith(fontFamily: 'monospace'),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                    Icon(Icons.edit_outlined, size: 16, color: Colors.grey.shade600),
+                                  ],
+                                ),
+                              ),
+                            ),
+                      ),
+                      if (_isEditingPath) ...[
+                        IconButton(
+                          tooltip: 'Перейти',
+                          icon: const Icon(Icons.check_rounded, color: Colors.green),
+                          onPressed: _navigateToPath,
+                        ),
+                        IconButton(
+                          tooltip: 'Отмена',
+                          icon: const Icon(Icons.close_rounded, color: Colors.red),
+                          onPressed: () => setState(() => _isEditingPath = false),
+                        ),
+                      ] else ...[
+                        IconButton(
+                          tooltip: 'Мой компьютер',
+                          icon: const Icon(Icons.computer_rounded),
+                          onPressed: _goToMyComputer,
+                        ),
+                        IconButton(
+                          tooltip: 'Вверх',
+                          icon: const Icon(Icons.arrow_upward_rounded),
+                          onPressed: widget.path.isEmpty ? null : () => widget.onOpenDir(_parentPath(widget.path)),
+                        ),
+                        IconButton(
+                          tooltip: 'Обновить',
+                          icon: const Icon(Icons.refresh_rounded),
+                          onPressed: widget.onRefresh,
+                        ),
+                      ],
+                    ],
+                  ),
+                  // Быстрые ссылки
+                  if (!_isEditingPath && widget.path.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Row(
+                        children: [
+                          _QuickLink(
+                            icon: Icons.computer_rounded,
+                            label: 'Диски',
+                            onTap: () => widget.onOpenDir('__drives__'),
+                          ),
+                          const SizedBox(width: 8),
+                          _QuickLink(
+                            icon: Icons.home_rounded,
+                            label: 'Домашняя папка',
+                            onTap: () => widget.onOpenDir('~'),
+                          ),
+                          const SizedBox(width: 8),
+                          _QuickLink(
+                            icon: Icons.folder_special_rounded,
+                            label: 'Документы',
+                            onTap: () => widget.onOpenDir('~/Documents'),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  IconButton(
-                    tooltip: 'Вверх',
-                    icon: const Icon(Icons.arrow_upward_rounded),
-                    onPressed: path.isEmpty ? null : () => onOpenDir(_parentPath(path)),
-                  ),
-                  IconButton(
-                    tooltip: 'Обновить',
-                    icon: const Icon(Icons.refresh_rounded),
-                    onPressed: onRefresh,
-                  ),
                 ],
               ),
             ),
@@ -196,17 +1093,17 @@ class _FilesTab extends StatelessWidget {
                     margin: EdgeInsets.zero,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                     child: ListView.separated(
-                      itemCount: entries.length,
+                      itemCount: widget.entries.length,
                       separatorBuilder: (_, __) => const Divider(height: 1),
                       itemBuilder: (_, i) {
-                        final e = entries[i];
+                        final e = widget.entries[i];
                         final name = (e['name'] as String?) ?? '';
                         final isDir = e['is_dir'] == true;
                         final fullPath = (e['path'] as String?) ?? name;
                         return ListTile(
                           leading: Icon(isDir ? Icons.folder_rounded : Icons.article_rounded, color: isDir ? Colors.amber.shade700 : null),
                           title: Text(name, style: theme.textTheme.bodyMedium),
-                          onTap: () => isDir ? onOpenDir(fullPath) : onOpenFile(fullPath),
+                          onTap: () => isDir ? widget.onOpenDir(fullPath) : widget.onOpenFile(fullPath),
                           dense: true,
                         );
                       },
@@ -223,26 +1120,26 @@ class _FilesTab extends StatelessWidget {
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                     child: Padding(
                       padding: const EdgeInsets.all(12.0),
-                      child: previewPath == null
+                      child: widget.previewPath == null
                           ? Center(
                               child: Text('Предпросмотр файла', style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
                             )
                           : Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                Text(previewPath!, style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace')),
+                                Text(widget.previewPath!, style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace')),
                                 const SizedBox(height: 8),
                                 Expanded(
                                   child: SingleChildScrollView(
                                     child: Text(
-                                      previewText ?? '',
+                                      widget.previewText ?? '',
                                       style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
                                     ),
                                   ),
                                 ),
-                                if (previewSize != null)
+                                if (widget.previewSize != null)
                                   Text(
-                                    'Размер: $previewSize байт',
+                                    'Размер: ${widget.previewSize} байт',
                                     textAlign: TextAlign.right,
                                     style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                                   ),
@@ -260,7 +1157,55 @@ class _FilesTab extends StatelessWidget {
   }
 }
 
-class _ActionsTab extends StatelessWidget {
+class _QuickLink extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  
+  const _QuickLink({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.primary.withOpacity(0.1),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: theme.colorScheme.primary.withOpacity(0.2)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 16, color: theme.colorScheme.primary),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.primary,
+                  fontWeight: FontWeight.w500,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SettingsTab extends StatefulWidget {
+  final ServerModel server;
+  final String? currentServerName;
   final Map<String, dynamic>? sysInfo;
   final Uint8List? screenshot;
   final String? clipboardText;
@@ -268,7 +1213,11 @@ class _ActionsTab extends StatelessWidget {
   final VoidCallback onScreenshot;
   final VoidCallback onClipboardGet;
   final Future<void> Function() onClipboardSet;
-  const _ActionsTab({
+  final Function(String) onServerNameChanged;
+  
+  const _SettingsTab({
+    required this.server,
+    required this.currentServerName,
     required this.sysInfo,
     required this.screenshot,
     required this.clipboardText,
@@ -276,86 +1225,376 @@ class _ActionsTab extends StatelessWidget {
     required this.onScreenshot,
     required this.onClipboardGet,
     required this.onClipboardSet,
+    required this.onServerNameChanged,
   });
 
   @override
-  Widget build(BuildContext context) {
-    final info = sysInfo ?? {};
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          GridView.count(
-            crossAxisCount: 2,
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            crossAxisSpacing: 12,
-            mainAxisSpacing: 12,
-            childAspectRatio: 2.5,
-            children: [
-              _ActionButton(icon: Icons.info_outline_rounded, label: 'Сист. инфо', onPressed: onSysInfo),
-              _ActionButton(icon: Icons.screenshot_monitor_rounded, label: 'Скриншот', onPressed: onScreenshot),
-              _ActionButton(icon: Icons.content_paste_go_rounded, label: 'Буфер', onPressed: onClipboardGet),
-              _ActionButton(icon: Icons.content_paste_off_rounded, label: 'Буфер (set)', onPressed: () => onClipboardSet()),
-            ],
-          ),
-          const SizedBox(height: 16),
-          if (info.isNotEmpty)
-            _InfoCard(
-              title: 'Система',
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: info.entries.map((e) => Text('${e.key}: ${e.value}')).toList(),
-              ),
-            ),
-          if (screenshot != null)
-            _InfoCard(
-              title: 'Скриншот',
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: Image.memory(screenshot!, fit: BoxFit.contain),
-              ),
-            ),
-          if (clipboardText != null)
-            _InfoCard(
-              title: 'Буфер обмена',
-              child: Text(clipboardText!),
-            ),
-        ],
-      ),
-    );
-  }
+  State<_SettingsTab> createState() => _SettingsTabState();
 }
 
-class _ActionButton extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final VoidCallback onPressed;
-  const _ActionButton({required this.icon, required this.label, required this.onPressed});
+class _SettingsTabState extends State<_SettingsTab> {
+  late TextEditingController _nameController;
+  bool _isEditingName = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(text: widget.currentServerName ?? '');
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveServerName() async {
+    final newName = _nameController.text.trim();
+    if (newName.isEmpty) return;
+    
+    try {
+      // Здесь должен быть вызов API для сохранения имени сервера
+      widget.onServerNameChanged(newName);
+      setState(() => _isEditingName = false);
+      
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Имя сервера изменено на "$newName"'),
+            backgroundColor: Colors.green.shade600,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Ошибка сохранения: $e'),
+            backgroundColor: Colors.red.shade600,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Card(
-      elevation: 0,
-      color: theme.colorScheme.surfaceContainer,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: InkWell(
-        onTap: onPressed,
-        borderRadius: BorderRadius.circular(16),
+    final info = widget.sysInfo ?? {};
+    
+    return Container(
+      color: const Color(0xFFF8FAFC),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
         child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Icon(icon, color: theme.colorScheme.primary),
-            const SizedBox(height: 8),
-            Text(label, style: theme.textTheme.bodyMedium),
+            // Настройки сервера
+            _SettingsSection(
+              title: 'Настройки сервера',
+              icon: Icons.dns_rounded,
+              children: [
+                _SettingItem(
+                  icon: Icons.edit_rounded,
+                  title: 'Имя сервера',
+                  subtitle: (widget.currentServerName?.isEmpty == true) ? 'Не задано' : widget.currentServerName,
+                  trailing: _isEditingName 
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            icon: const Icon(Icons.check_rounded, color: Colors.green),
+                            onPressed: _saveServerName,
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close_rounded, color: Colors.red),
+                            onPressed: () {
+                              setState(() {
+                                _isEditingName = false;
+                                _nameController.text = widget.currentServerName ?? '';
+                              });
+                            },
+                          ),
+                        ],
+                      )
+                    : IconButton(
+                        icon: const Icon(Icons.edit_outlined),
+                        onPressed: () => setState(() => _isEditingName = true),
+                      ),
+                  child: _isEditingName 
+                    ? TextField(
+                        controller: _nameController,
+                        decoration: const InputDecoration(
+                          hintText: 'Введите имя сервера',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        autofocus: true,
+                        onSubmitted: (_) => _saveServerName(),
+                      )
+                    : null,
+                ),
+                _SettingItem(
+                  icon: Icons.code_rounded,
+                  title: 'Код сервера',
+                  subtitle: widget.server.code,
+                  trailing: const Icon(Icons.content_copy_rounded),
+                  onTap: () {
+                    // Копировать код в буфер обмена
+                  },
+                ),
+                _SettingItem(
+                  icon: Icons.circle,
+                  iconColor: widget.server.online ? Colors.green : Colors.grey,
+                  title: 'Статус',
+                  subtitle: widget.server.online ? 'Онлайн' : 'Оффлайн',
+                ),
+              ],
+            ),
+            
+            const SizedBox(height: 20),
+            
+            // Управление
+            _SettingsSection(
+              title: 'Управление',
+              icon: Icons.build_rounded,
+              children: [
+                _SettingItem(
+                  icon: Icons.info_outline_rounded,
+                  title: 'Системная информация',
+                  subtitle: 'Получить данные о системе',
+                  onTap: widget.onSysInfo,
+                ),
+                _SettingItem(
+                  icon: Icons.screenshot_monitor_rounded,
+                  title: 'Скриншот экрана',
+                  subtitle: 'Сделать снимок экрана',
+                  onTap: widget.onScreenshot,
+                ),
+                _SettingItem(
+                  icon: Icons.content_paste_go_rounded,
+                  title: 'Получить буфер обмена',
+                  subtitle: 'Скопировать содержимое буфера',
+                  onTap: widget.onClipboardGet,
+                ),
+                _SettingItem(
+                  icon: Icons.content_paste_off_rounded,
+                  title: 'Установить буфер обмена',
+                  subtitle: 'Изменить содержимое буфера',
+                  onTap: () => widget.onClipboardSet(),
+                ),
+              ],
+            ),
+            
+            const SizedBox(height: 20),
+            
+            // Информация
+            if (info.isNotEmpty || widget.screenshot != null || widget.clipboardText != null)
+              _SettingsSection(
+                title: 'Информация',
+                icon: Icons.info_rounded,
+                children: [
+                  if (info.isNotEmpty)
+                    _InfoCard(
+                      title: 'Система',
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: info.entries.map((e) => 
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SizedBox(
+                                  width: 120,
+                                  child: Text(
+                                    '${e.key}:',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w500,
+                                      color: Colors.grey.shade700,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    '${e.value}',
+                                    style: const TextStyle(fontFamily: 'monospace'),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ).toList(),
+                      ),
+                    ),
+                  if (widget.screenshot != null)
+                    _InfoCard(
+                      title: 'Скриншот',
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: Image.memory(widget.screenshot!, fit: BoxFit.contain),
+                      ),
+                    ),
+                  if (widget.clipboardText != null)
+                    _InfoCard(
+                      title: 'Буфер обмена',
+                      child: Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.grey.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.grey.shade200),
+                        ),
+                        child: Text(
+                          widget.clipboardText!,
+                          style: const TextStyle(fontFamily: 'monospace'),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
           ],
         ),
       ),
     );
   }
 }
+
+class _SettingsSection extends StatelessWidget {
+  final String title;
+  final IconData icon;
+  final List<Widget> children;
+  
+  const _SettingsSection({
+    required this.title,
+    required this.icon,
+    required this.children,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 12),
+          child: Row(
+            children: [
+              Icon(icon, size: 20, color: theme.colorScheme.primary),
+              const SizedBox(width: 8),
+              Text(
+                title,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.bold,
+                  color: theme.colorScheme.primary,
+                ),
+              ),
+            ],
+          ),
+        ),
+        Card(
+          elevation: 0,
+          color: Colors.white,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          child: Column(
+            children: children.map((child) {
+              final isLast = children.indexOf(child) == children.length - 1;
+              return Column(
+                children: [
+                  child,
+                  if (!isLast) const Divider(height: 1, indent: 16, endIndent: 16),
+                ],
+              );
+            }).toList(),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SettingItem extends StatelessWidget {
+  final IconData icon;
+  final Color? iconColor;
+  final String title;
+  final String? subtitle;
+  final Widget? trailing;
+  final Widget? child;
+  final VoidCallback? onTap;
+  
+  const _SettingItem({
+    required this.icon,
+    this.iconColor,
+    required this.title,
+    this.subtitle,
+    this.trailing,
+    this.child,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(16),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: (iconColor ?? theme.colorScheme.primary).withOpacity(0.1),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: 20,
+                    color: iconColor ?? theme.colorScheme.primary,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (subtitle != null) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle!,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: Colors.grey.shade600,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (trailing != null) trailing!,
+              ],
+            ),
+            if (child != null) ...[
+              const SizedBox(height: 12),
+              child!,
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 
 class _InfoCard extends StatelessWidget {
   final String title;
@@ -393,6 +1632,10 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
   double _diskPercent = 0;
   int _memUsed = 0;
   int _memTotal = 0;
+  Timer? _heartbeatTimer;
+  Timer? _reconnectTimer;
+  bool _isReconnecting = false;
+  String? _currentServerName;
 
   final _outCtrl = ScrollController();
   final List<String> _output = [];
@@ -418,12 +1661,15 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
   void initState() {
     super.initState();
     _online = widget.server.online;
-    _tabController = TabController(length: 5, vsync: this);
+    _currentServerName = widget.server.name;
+    _tabController = TabController(length: 6, vsync: this);
     _connect();
   }
 
   @override
   void dispose() {
+    _heartbeatTimer?.cancel();
+    _reconnectTimer?.cancel();
     _tabController.dispose();
     _inputCtrl.dispose();
     _outCtrl.dispose();
@@ -432,11 +1678,21 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
   }
 
   Future<void> _connect() async {
+    if (_isReconnecting) return;
+    _isReconnecting = true;
+    
     try {
       print('[DEBUG] Connecting to WebSocket for server ${widget.server.id}');
       final ch = await ServerService.I.connectWs(widget.server.id);
-      setState(() => _channel = ch);
+      setState(() {
+        _channel = ch;
+        _online = true;
+      });
+      _isReconnecting = false;
       print('[DEBUG] WebSocket connected successfully');
+      
+      // Start heartbeat
+      _startHeartbeat();
       
       // Request initial data for new tabs
       ch.sink.add(jsonEncode({'type': 'sys_info'}));
@@ -450,6 +1706,10 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
           final data = jsonDecode(event as String) as Map<String, dynamic>;
           final type = data['type'] as String?;
           final payload = data['payload'];
+          
+          // Reset reconnect timer on any message
+          _resetReconnectTimer();
+          
           if (type == 'status') {
             final online = (payload as Map<String, dynamic>)['online'] as bool? ?? false;
             setState(() => _online = online);
@@ -492,7 +1752,6 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
               if (b64 != null) {
                 try {
                   final bytes = base64Decode(b64);
-                  // Use String.fromCharCodes instead of utf8.decode to avoid dart:io on web
                   txt = String.fromCharCodes(bytes);
                 } catch (_) {}
               }
@@ -502,7 +1761,9 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
                 _filePreviewSize = (b64 != null) ? (base64Decode(b64).length) : null;
               });
             } else {
-              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('file_read: ${p['error']}')));
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('file_read: ${p['error']}')));
+              }
             }
           } else if (type == 'sys_info') {
             setState(() => _sysInfo = (payload as Map<String, dynamic>));
@@ -513,47 +1774,97 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
                 setState(() => _screenshot = base64Decode(p['b64'] as String));
               } catch (_) {}
             } else {
-              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('screenshot: ${p['error']}')));
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('screenshot: ${p['error']}')));
+              }
             }
           } else if (type == 'clipboard_get') {
             final p = payload as Map<String, dynamic>;
             if (p['ok'] == true) {
               setState(() => _clipboardText = p['text'] as String?);
             } else {
-              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('clipboard_get: ${p['error']}')));
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('clipboard_get: ${p['error']}')));
+              }
             }
           } else if (type == 'clipboard_set') {
             final p = payload as Map<String, dynamic>;
             if (p['ok'] == true) {
-              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Буфер обмена установлен')));
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Буфер обмена установлен')));
+              }
             } else {
-              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('clipboard_set: ${p['error']}')));
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('clipboard_set: ${p['error']}')));
+              }
             }
+          } else if (type == 'pong') {
+            // Heartbeat response received
+            print('[DEBUG] Heartbeat pong received');
           }
         } catch (e) {
           print('[DEBUG] Error processing WebSocket message: $e');
         }
       }, onDone: () {
         print('[DEBUG] WebSocket connection closed');
-        setState(() => _online = false);
+        _handleDisconnection();
       }, onError: (error) {
         print('[DEBUG] WebSocket error: $error');
-        setState(() => _online = false);
+        _handleDisconnection();
       });
     } catch (e) {
       print('[DEBUG] WebSocket connection failed: $e');
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('WS ошибка: $e')));
-      setState(() => _online = false);
-      
-      // Retry connection after 3 seconds
-      Future.delayed(const Duration(seconds: 3), () {
-        if (mounted) {
-          print('[DEBUG] Retrying WebSocket connection...');
-          _connect();
-        }
-      });
+      _isReconnecting = false;
+      if (mounted) {
+        setState(() => _online = false);
+        _scheduleReconnect();
+      }
     }
+  }
+
+  void _startHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 30), (timer) {
+      final ch = _channel;
+      if (ch != null && mounted) {
+        try {
+          ch.sink.add(jsonEncode({'type': 'ping'}));
+          print('[DEBUG] Heartbeat ping sent');
+        } catch (e) {
+          print('[DEBUG] Failed to send heartbeat: $e');
+          _handleDisconnection();
+        }
+      }
+    });
+  }
+
+  void _resetReconnectTimer() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(const Duration(seconds: 45), () {
+      if (mounted) {
+        print('[DEBUG] No messages received for 45 seconds, reconnecting...');
+        _handleDisconnection();
+      }
+    });
+  }
+
+  void _handleDisconnection() {
+    _heartbeatTimer?.cancel();
+    _reconnectTimer?.cancel();
+    if (mounted) {
+      setState(() => _online = false);
+      _scheduleReconnect();
+    }
+  }
+
+  void _scheduleReconnect() {
+    if (_isReconnecting) return;
+    Future.delayed(const Duration(seconds: 5), () {
+      if (mounted && !_online) {
+        print('[DEBUG] Attempting to reconnect...');
+        _connect();
+      }
+    });
   }
 
   void _autoScroll() {
@@ -636,6 +1947,27 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
     ch.sink.add(jsonEncode({'type': 'clipboard_set', 'payload': {'text': text}}));
   }
 
+  Future<void> _updateServerName(String newName) async {
+    try {
+      await ApiClient.I.put('/client/servers/${widget.server.id}/name', {'name': newName});
+      
+      setState(() {
+        // Обновляем локальную переменную имени сервера
+        _currentServerName = newName;
+      });
+    } catch (e) {
+      // Показываем ошибку при исключении
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Ошибка сохранения имени: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -654,48 +1986,44 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
               ),
             ),
             const SizedBox(width: 8),
-            Flexible(child: Text(widget.server.name ?? 'Сервер ${widget.server.code}')),
+            Flexible(child: Text(_currentServerName ?? 'Сервер ${widget.server.code}')),
           ],
         ),
         bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(60),
+          preferredSize: const Size.fromHeight(56),
           child: Container(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
             decoration: BoxDecoration(
               color: Colors.grey.shade100,
-              borderRadius: BorderRadius.circular(25),
+              borderRadius: BorderRadius.circular(28),
             ),
             child: TabBar(
               controller: _tabController,
               indicator: BoxDecoration(
                 color: Colors.white,
-                borderRadius: BorderRadius.circular(20),
+                borderRadius: BorderRadius.circular(22),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withOpacity(0.1),
-                    blurRadius: 8,
+                    color: Colors.black.withOpacity(0.08),
+                    blurRadius: 6,
                     offset: const Offset(0, 2),
                   ),
                 ],
               ),
               indicatorSize: TabBarIndicatorSize.tab,
+              indicatorPadding: const EdgeInsets.all(4),
               dividerColor: Colors.transparent,
               labelColor: const Color(0xFF1E293B),
               unselectedLabelColor: const Color(0xFF64748B),
-              labelStyle: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
-              unselectedLabelStyle: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-              ),
+              splashFactory: NoSplash.splashFactory,
+              overlayColor: WidgetStateProperty.all(Colors.transparent),
               tabs: const [
-                Tab(text: 'Мониторинг'),
-                Tab(text: 'Терминал'),
-                Tab(text: 'Процессы'),
-                Tab(text: 'Файлы'),
-                Tab(text: 'Управление'),
+                Tab(icon: Icon(Icons.analytics_rounded, size: 22)),
+                Tab(icon: Icon(Icons.terminal_rounded, size: 22)),
+                Tab(icon: Icon(Icons.smart_toy_rounded, size: 22)),
+                Tab(icon: Icon(Icons.memory_rounded, size: 22)),
+                Tab(icon: Icon(Icons.folder_rounded, size: 22)),
+                Tab(icon: Icon(Icons.settings_rounded, size: 22)),
               ],
             ),
           ),
@@ -703,6 +2031,7 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
       ),
       body: TabBarView(
         controller: _tabController,
+        physics: const BouncingScrollPhysics(),
         children: [
           _MonitoringTab(metrics: {
             'cpu': _cpu,
@@ -713,6 +2042,7 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
             'time': DateTime.now().millisecondsSinceEpoch / 1000,
           }),
           _TerminalTab(output: _output, inputCtrl: _inputCtrl, onSend: _sendCmd, outCtrl: _outCtrl, online: _online),
+          _AITab(server: widget.server),
           _ProcessesTab(items: _ps, onRefresh: _requestPsList, onKill: _killProcess, loading: _psLoading),
           _FilesTab(
             path: _currentPath,
@@ -724,7 +2054,9 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
             previewText: _filePreviewText,
             previewSize: _filePreviewSize,
           ),
-          _ActionsTab(
+          _SettingsTab(
+            server: widget.server,
+            currentServerName: _currentServerName,
             sysInfo: _sysInfo,
             screenshot: _screenshot,
             clipboardText: _clipboardText,
@@ -732,6 +2064,7 @@ class _ServerDetailPageState extends State<ServerDetailPage> with TickerProvider
             onScreenshot: _requestScreenshot,
             onClipboardGet: _getClipboard,
             onClipboardSet: _setClipboardDialog,
+            onServerNameChanged: _updateServerName,
           ),
         ],
       ),
@@ -788,7 +2121,6 @@ class _MonitoringTabState extends State<_MonitoringTab> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final cpu = (widget.metrics['cpu'] as num?)?.toDouble() ?? 0.0;
     final memPercent = (widget.metrics['mem_percent'] as num?)?.toDouble() ?? 0.0;
     final memUsed = (widget.metrics['mem_used'] as num?)?.toInt() ?? 0;

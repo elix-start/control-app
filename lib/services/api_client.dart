@@ -48,6 +48,14 @@ class ApiClient {
     throw Exception('HTTP ${res.statusCode}: ${res.body}');
   }
 
+  Future<Map<String, dynamic>> put(String path, Map<String, dynamic> body, {bool auth = true}) async {
+    final res = await http.put(_uri(path), headers: await _headers(auth: auth), body: jsonEncode(body));
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    }
+    throw Exception('HTTP ${res.statusCode}: ${res.body}');
+  }
+
   Future<Map<String, dynamic>> delete(String path, {bool auth = true}) async {
     final res = await http.delete(_uri(path), headers: await _headers(auth: auth));
     if (res.statusCode >= 200 && res.statusCode < 300) {
